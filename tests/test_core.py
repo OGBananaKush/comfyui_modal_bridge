@@ -2026,7 +2026,7 @@ def test_cancel_is_finalised_by_the_worker_itself():
         isinstance(h.type, ast.Name) and h.type.id == "BaseException" for h in t.handlers))
     h = next(h for h in main.handlers if isinstance(h.type, ast.Name) and h.type.id == "BaseException")
     seg = code_only(ast.get_source_segment(src, h))
-    assert "InputCancellation" in seg and '"status": "cancelled"' in seg, "取消分支没有落定终态"
+    assert "InputCancellation" in seg and "_cancellation_outcome(" in seg, "取消分支没有落定终态"
     body = code_only(ast.get_source_segment(src, fn))
     i = body.index('if cur.get("status") in ("cancelled", "failed"):')
     assert i < body.index('"status": "running", "started_at"'), "起跑时会覆盖已到的取消 / 判死"

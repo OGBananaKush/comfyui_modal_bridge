@@ -113,6 +113,19 @@ _STALE_GRACE_S = 120
 # 这条只为兜住「容器在 @modal.enter 就失败(镜像 / 依赖 / ComfyUI 起不来)」:run() 根本不会执行,
 # 状态永远 queued,不回收、Dict 一直涨,CLI / MCP 一直等(2026-09-24 review #12)。
 _QUEUE_STALE_S = 6 * 3600
+# Modal 撞 timeout 时,往容器里送的也是 InputCancellation —— 和用户取消是同一个异常,只能按已执行时长区分。
+# 计时起点取 _worker_run 的入口:Modal 从 input 开始执行起算,两者只差毫秒级;余量覆盖调度和时钟误差。
+# 以前两者都记成 cancelled、原因为空,看起来像有人手动取消(2026-11-04 c4704ddf:取消信号落在 start 后整 1200.0s)。
+_TIMEOUT_CANCEL_MARGIN_S = 5
+
+
+def _cancellation_outcome(elapsed: float) -> dict:
+    """InputCancellation 落到 worker 时的终态:执行时长到了部署时的超时上限 → 撞超时(failed + 原因),否则是用户取消。"""
+    if elapsed >= WORKER_TIMEOUT - _TIMEOUT_CANCEL_MARGIN_S:
+        return {"status": "failed", "timed_out": True,
+                "error": (f"任务执行超过 worker 超时上限 {WORKER_TIMEOUT}s,被 Modal 终止(这段时间已计费)。"
+                          f"上限由 config 的 worker_timeout_sec 决定,改完要重新部署才生效;也可以把任务拆小。")}
+    return {"status": "cancelled"}
 
 
 def _stale_reason(s, now: float) -> str:
@@ -878,6 +891,7 @@ def _worker_run(workflow: dict, job_id: str, input_images: list | None = None,
     # call_id 现在存独立 key(见 run_endpoint);等它出现仅为让 cancel 可用,等不到也继续。
     # ⚠ 等的是**真实** call_id:run_endpoint 会先写占位值,认占位就等于没等。
     # 占位值说明 run_endpoint 还没写回(或已经死了写不回了)→ 自己补上,不必干等(见 _claim_pending_call_id)。
+    t_entry = time.time()   # Modal timeout 的计时起点(见 _cancellation_outcome),必须在任何等待之前取
     for _ in range(50):  # 最多 ~5s
         if _call_id(job_id) or _claim_pending_call_id(job_id):
             break
@@ -1008,10 +1022,12 @@ def _worker_run(workflow: dict, job_id: str, input_images: list | None = None,
             #   状态停在 running,22 分钟后被 _stale_reason 误报成「被 Modal 强杀、已计费」,
             #   而那是用户自己取消的任务(2026-09-24 review)。写的是同一个值,与 cancel_endpoint
             #   不冲突;已是终态(worker 抢先写完)就不动。
+            #   撞超时也走这里(Modal 同样送 InputCancellation),按执行时长落成 failed + 原因,见 _cancellation_outcome。
             try:
                 cur = job_state.get(job_id) or {}
                 if cur.get("status") not in ("completed", "failed", "cancelled"):
-                    job_state[job_id] = {**cur, "status": "cancelled", "completed_at": time.time()}
+                    now = time.time()
+                    job_state[job_id] = {**cur, **_cancellation_outcome(now - t_entry), "completed_at": now}
             except Exception:
                 pass
         raise

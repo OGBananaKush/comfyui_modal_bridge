@@ -800,6 +800,48 @@ def test_k8_cancel_during_running_write_still_finalises(ma, monkeypatch):
 
 
 # ============================================================================
+# K8b — 撞 Modal 超时也是 InputCancellation:按执行时长落 failed + 原因,用户取消仍是 cancelled
+# ============================================================================
+def _run_cancelled_after(ma, monkeypatch, elapsed, pre_status=None):
+    clock = [1000.0]
+    monkeypatch.setattr(ma, "time", types.SimpleNamespace(time=lambda: clock[0], sleep=lambda s: None))
+    monkeypatch.setattr(cw, "interrupt_comfy", lambda: None)
+    js = ma._t.js
+    js["j"] = {"status": "queued", "queued_at": 1.0}
+    js["j:call"] = "fc-x"
+
+    def fake_run(workflow, job_id, input_images, materialize, on_progress):
+        clock[0] += elapsed
+        if pre_status:      # cancel_endpoint 抢先落了终态
+            js.d["j"] = {**js.d["j"], "status": pre_status, "completed_at": clock[0]}
+        raise InputCancellation("Input was cancelled")
+    monkeypatch.setattr(cw, "run_workflow", fake_run)
+    with pytest.raises(InputCancellation):
+        ma._worker_run({"1": {}}, "j")
+    return js.get("j")
+
+
+def test_k8b_timeout_cancellation_is_failed_with_reason(ma, monkeypatch):
+    s = _run_cancelled_after(ma, monkeypatch, ma.WORKER_TIMEOUT - 0.4)
+    assert s["status"] == "failed" and s.get("timed_out") is True, s
+    assert f"{ma.WORKER_TIMEOUT}s" in s["error"] and "worker_timeout_sec" in s["error"], s["error"]
+    assert s["completed_at"] == 1000.0 + ma.WORKER_TIMEOUT - 0.4
+
+
+def test_k8b_user_cancel_stays_cancelled(ma, monkeypatch):
+    s = _run_cancelled_after(ma, monkeypatch, 30.0)
+    assert s["status"] == "cancelled" and "error" not in s and "timed_out" not in s, s
+    # 边界:差 6s 到上限(超出余量)仍算用户取消
+    s = _run_cancelled_after(ma, monkeypatch, ma.WORKER_TIMEOUT - 6)
+    assert s["status"] == "cancelled", s
+
+
+def test_k8b_endpoint_cancel_near_timeout_not_overwritten(ma, monkeypatch):
+    s = _run_cancelled_after(ma, monkeypatch, ma.WORKER_TIMEOUT, pre_status="cancelled")
+    assert s["status"] == "cancelled" and "timed_out" not in s, "用户已取消的终态被改写成超时"
+
+
+# ============================================================================
 # K9 — 两段同步数的采样:进度不能冻结在第一段末尾
 # ============================================================================
 def test_k9_progress_resets_when_v_goes_back(ma, monkeypatch):
