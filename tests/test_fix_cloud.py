@@ -178,6 +178,7 @@ def ma(monkeypatch):
     monkeypatch.setattr(m, "modal", fake_modal)
     monkeypatch.setattr(m, "_check", lambda key: None)
     monkeypatch.setattr(m, "_LOADED_LOCAL_DIGESTS", None)
+    monkeypatch.setattr(m, "_PROVENANCE", {})   # 模块级缓存:别让上一个用例的值漏过来,也别真去跑 git
     monkeypatch.setattr(m, "_last_sweep", [0.0])
     monkeypatch.setattr(m, "_last_orphan_sweep", [0.0])
     monkeypatch.setattr(m, "_gpu_name", lambda: "NVIDIA H100")
@@ -839,6 +840,48 @@ def test_k8b_user_cancel_stays_cancelled(ma, monkeypatch):
 def test_k8b_endpoint_cancel_near_timeout_not_overwritten(ma, monkeypatch):
     s = _run_cancelled_after(ma, monkeypatch, ma.WORKER_TIMEOUT, pre_status="cancelled")
     assert s["status"] == "cancelled" and "timed_out" not in s, "用户已取消的终态被改写成超时"
+
+
+# ============================================================================
+# K8c — provenance:这一单实际跑在的桥 / ComfyUI 版本,取容器自身,一路带到终态
+# ============================================================================
+def _fake_git(out, rc=0, calls=None):
+    def run(cmd, **kw):
+        if calls is not None:
+            calls.append(cmd)
+        assert cmd[:3] == ["git", "-C", "/comfyui"], cmd
+        return types.SimpleNamespace(returncode=rc, stdout=out + "\n", stderr="")
+    return types.SimpleNamespace(run=run)
+
+
+def test_k8c_provenance_carried_to_completed(ma, monkeypatch):
+    monkeypatch.setenv("MODAL_BRIDGE_VERSION", "0.8.63")
+    monkeypatch.setenv("MODAL_BRIDGE_COMFYUI_TAG", "v0.37.2")
+    calls = []
+    monkeypatch.setattr(ma, "_PROVENANCE", None)
+    monkeypatch.setattr(ma, "subprocess", _fake_git("830232b85604", calls=calls))
+    monkeypatch.setattr(cw, "run_workflow", lambda **kw: {"images": [], "errors": [], "data_base64": "AA=="})
+    for jid in ("j1", "j2"):
+        ma._t.js[jid] = {"status": "queued"}
+        ma._t.js[f"{jid}:call"] = "fc-x"
+        ma._worker_run({"1": {}}, jid)
+        s = ma._t.js.get(jid)
+        assert s["status"] == "completed", s
+        assert (s.get("bridge_version"), s.get("comfyui_tag"), s.get("comfyui_commit")) == \
+            ("0.8.63", "v0.37.2", "830232b85604"), s
+    assert len(calls) == 1, "每个容器只该取一次 git HEAD"
+    # /status 原样透传
+    r = ma.status_endpoint(job_id="j1", key="k", x_bridge_key="k")
+    assert (r.get("bridge_version"), r.get("comfyui_tag"), r.get("comfyui_commit")) == \
+        ("0.8.63", "v0.37.2", "830232b85604"), r
+
+
+def test_k8c_provenance_omits_unknowns(ma, monkeypatch):
+    monkeypatch.delenv("MODAL_BRIDGE_VERSION", raising=False)
+    monkeypatch.delenv("MODAL_BRIDGE_COMFYUI_TAG", raising=False)
+    monkeypatch.setattr(ma, "_PROVENANCE", None)
+    monkeypatch.setattr(ma, "subprocess", _fake_git("fatal: not a git repository", rc=128))
+    assert ma._provenance() == {}, "取不到就不写,不能拿默认值冒充"
 
 
 # ============================================================================

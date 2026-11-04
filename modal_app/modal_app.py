@@ -771,6 +771,31 @@ def _gpu_name() -> str:
     return _GPU_NAME or _detect_gpu_name()
 
 
+_PROVENANCE: dict | None = None
+
+
+def _provenance() -> dict:
+    """这一单**实际**跑在的版本:桥版本和 ComfyUI tag 取本容器镜像里烤的 ENV,commit 取 /comfyui 的 git HEAD。
+    下游拿它判断「同 seed 两次结果不同是不是版本变了」。不能用 /health 的 deployed_version 代替:
+    部署时还在跑的任务留在旧容器上跑完,那时 /health 报的已经是新版本。
+    取不到的字段不写(不拿默认值冒充),每个容器只算一次。"""
+    global _PROVENANCE
+    if _PROVENANCE is None:
+        p = {}
+        for key, env in (("bridge_version", "MODAL_BRIDGE_VERSION"), ("comfyui_tag", "MODAL_BRIDGE_COMFYUI_TAG")):
+            if os.environ.get(env):
+                p[key] = os.environ[env]
+        try:
+            r = subprocess.run(["git", "-C", "/comfyui", "rev-parse", "--short=12", "HEAD"],
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{7,40}", r.stdout.strip()):
+                p["comfyui_commit"] = r.stdout.strip()
+        except Exception:
+            pass
+        _PROVENANCE = p
+    return dict(_PROVENANCE)
+
+
 def _worker_ensure_alive(self):
     """快照恢复路径上的正确性闸门 + 自愈(GPU/CPU worker 共用):快照关时直接返回;开时探活失败
     就原地重启子进程(退化为一次普通 boot,不比无快照更糟),而非 raise 杀容器进重试循环。
@@ -922,7 +947,8 @@ def _worker_run(workflow: dict, job_id: str, input_images: list | None = None,
         job_state[job_id] = {**cur, "status": "running", "started_at": time.time(),
                              "timeout_s": WORKER_TIMEOUT,   # 按任务记超时,见 _stale_reason
                              # 实际卡型(gpu 字段只是候选列表,见 _GPU_NAME)。之后的写入都是 {**现有记录} 合并,会一路带到终态
-                             **({"gpu_actual": gpu_actual} if gpu_actual else {})}
+                             **({"gpu_actual": gpu_actual} if gpu_actual else {}),
+                             **_provenance()}   # bridge_version / comfyui_tag / comfyui_commit,同样带到终态
         try:
             del job_state[f"{job_id}:progress"]   # 同 id 被回收后再提交时,别显示上一次的进度
         except Exception:
