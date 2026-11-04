@@ -1296,7 +1296,7 @@ function newProgress(initialStage = "preparing", wfName = null) {
 // =====================================================================
 // 单次跑(submit + poll + fetch_result)
 // =====================================================================
-// GPU:统一全部走 H100 → A100-80GB(原生 fallback)。
+// GPU:统一全部走 H100 → H200(原生 fallback)。
 // 不再按显存分档 —— 之前把小模型(klein 等)丢到 L40S 反而比大模型在 H100 上慢。
 // tier 入参保留(后端兼容),但恒为 "80g" 都指向同一个 H100 worker。
 // =====================================================================
@@ -2765,7 +2765,7 @@ async function syncCpuGuessToConfig(value) {
 // 就会和没写的那些分裂成两个同名分类(2026-08-30 踩过)。
 // category 是 [分类, 小节, 显示名];id 不变就不会丢用户已保存的值。
 const SETTINGS = [
-  // 注:GPU 已统一为 H100→A100-80GB(原生 fallback),不再有显存档选项。
+  // 注:GPU 已统一为 H100→H200(原生 fallback),不再有显存档选项。
   {
     id: "ModalBridge.batchCount",
     name: "Batch count",

@@ -94,7 +94,7 @@ MCP 本地模式就是这么做的。
 `completed` 可能带 `warnings: [str]`:工作流里有输出分支被 ComfyUI 校验剔除(比如没接线的 PreviewImage),
 合法分支照常跑完、少了那一份产物,每条写明节点与原因。**模型 / 参数在云端找不到**的分支不会这样放行:
 会先撤回、等 Volume 同步后重试,仍找不到就整单 `failed`。aigc-r2 交付时,job-complete 回调里也带同样的 `warnings`。
-`gpu` 是部署时的**候选卡型链**(如 `H100→A100-80GB`),实际跑在哪张卡看 `gpu_actual`(如 `NVIDIA H100 80GB HBM3`)。
+`gpu` 是部署时的**候选卡型链**(如 `H100→H200`),实际跑在哪张卡看 `gpu_actual`(如 `NVIDIA H100 80GB HBM3`)。
 `progress.s_it` 是滑窗中位数(≥3 个采样点才可信),可用于投影是否会撞 `worker_timeout_sec`。
 终态记录在云端只保留 1 小时(超过 200 条时更早裁剪),之后 poll 会得到 `not_found`。
 

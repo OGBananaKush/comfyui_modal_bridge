@@ -352,6 +352,16 @@ def test_gpu_fallback_chain_matches_the_cloud():
         "routes._GPU_FALLBACK_CHAIN 与 modal_app._GPU_CHAIN 不一致 —— 改了一边忘了另一边"
 
 
+def test_primary_h100_falls_back_to_h200_not_a100():
+    """2026-11-04:H100 排不到时落 H200,不再降 A100-80GB。A100(sm80)不在 sage 白名单、退回 SDPA,
+    H3 同参数墙钟慢 2.2–2.4 倍;H200 是 sm90,sage 照开。两份链由上一条测试保证一致。"""
+    assert rt._GPU_FALLBACK_CHAIN["H100"] == ["H100", "H200"]
+    # 主档能保证的显存仍按链里最小的卡(H100 80G)算,自动升档阈值不变
+    assert rt._tier_capacity_gb("H100", 80) == 80
+    src = (ROOT / "modal_app" / "modal_app.py").read_text(encoding="utf-8")
+    assert 'if cap in ("8.9", "9.0"):' in src, "sage 白名单变了:确认 H200(9.0)还在里面"
+
+
 # ── R5 / C13:Volume 读不到 ≠ 没有 ──────────────────────────────────────
 def _vol_down(cfg, max_age=60):
     raise local_nodes.VolumeUnavailable("Token invalid / network down")
