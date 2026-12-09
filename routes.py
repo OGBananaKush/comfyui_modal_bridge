@@ -19,6 +19,7 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 
+from . import bridge_gpu_profiles as gpu_profiles
 from . import categories
 from . import config as cfg_mod
 from . import contract
@@ -130,26 +131,30 @@ def extract_required_models(prompt: dict) -> list[dict]:
 
 
 # 各 GPU 显存(GB)。用于"按工作流估算显存自动选便宜档"。与前端 GPU_VRAM 保持一致。
-_GPU_VRAM_GB = {"L40S": 48, "A100-80GB": 80, "H100": 80, "H200": 141, "B200": 180, "A10G": 24, "L4": 24}
+_GPU_VRAM_GB = gpu_profiles.GPU_VRAM_GB
 _CHEAP_MARGIN_GB = 6  # 余量:估算 + 激活波动,est_vram 要比便宜卡显存低这么多才敢降档(防 OOM)
 
 # 云端各档排不到卡时的 fallback 链。**这是 modal_app/modal_app.py 里 _GPU_CHAIN 的副本**(云端不能
 # import 本模块,本模块也不能 import 那个 `import modal` 的文件),由 test_fix_routes 用 ast 抽两边比对。
 # 为什么要它(契约 C11,2026-10-05 深度 review):主档选 H200 时,云端排不到 H200 会落到 H100。
 # 以前按 H200 的 141G 判「放得下」,估算 110G 的工作流不升档 → 落到 H100 就 OOM。
-_GPU_FALLBACK_CHAIN = {
-    "B200":      ["B200", "H200", "H100"],
-    "H100":      ["H100", "H200"],
-    "H200":      ["H200", "H100"],
-    "A100-80GB": ["A100-80GB"],
-    "L40S":      ["L40S"],
-}
+_GPU_FALLBACK_CHAIN = {'B200': ['B200'],
+ 'B300': ['B300'],
+ 'H100': ['H100', 'H200'],
+ 'H200': ['H200'],
+ 'RTX-PRO-6000': ['RTX-PRO-6000'],
+ 'A100-80GB': ['A100-80GB'],
+ 'A100-40GB': ['A100-40GB'],
+ 'L40S': ['L40S'],
+ 'A10': ['A10'],
+ 'L4': ['L4'],
+ 'T4': ['T4']}
 
 
 def _tier_capacity_gb(gpu: str, default: int) -> int:
     """某档实际能保证的显存 = fallback 链里显存最小的那张卡(链外的卡就按它自己)。"""
-    chain = _GPU_FALLBACK_CHAIN.get(gpu, [gpu])
-    return min(_GPU_VRAM_GB.get(g, default) for g in chain)
+    chain = gpu_profiles.allocation_candidates(gpu, _GPU_FALLBACK_CHAIN)
+    return min(gpu_profiles.per_device_vram_gb(g) for g in chain)
 
 
 def _estimate_workflow_vram(prompt: dict, required: list | None = None) -> tuple[float, str, int]:
@@ -1146,6 +1151,8 @@ async def _deploy_locked(resp: web.StreamResponse, body: dict, token_id: str,
         "modal_volume_name": volume_name,
         "scaledown_window": scaledown,
         "default_gpu": default_gpu,
+        "cheap_gpu": body.get("cheap_gpu") or cfg.get("cheap_gpu", "L40S"),
+        "top_gpu": body.get("top_gpu") or cfg.get("top_gpu", "B200"),
         # GPU 档位是运行时路由(改它本不必部署,前端切换时已即时存过);这里一并收下,
         # 只是让「部署」也能兜住一次,避免即时保存失败时前后端看到的档位不一致。
         "gpu_tier": (body.get("gpu_tier") or cfg.get("gpu_tier") or "auto").strip().lower(),
@@ -1174,6 +1181,9 @@ async def _deploy_locked(resp: web.StreamResponse, body: dict, token_id: str,
         await _emit(resp, f"   ⚠ {_tag_change}\n")
     await _emit(resp, f"   plugin_version={node_sync.plugin_version()}  (会烤进云端 deployed_version)\n")
     await _emit(resp, f"   endpoint={endpoint_base}\n\n")
+    await _emit(resp, f"   GPU allocations: economy={cfg['cheap_gpu']} primary={cfg['default_gpu']} large-memory={cfg['top_gpu']}\n")
+    await _emit(resp, f"   CUDA profile: {env['MODAL_BRIDGE_CUDA_PROFILE']} (multi-GPU allocations require compatible workflow nodes)\n")
+
 
     # 3) 部署 app(首次拉镜像 3-5 分钟):并回节点清单 → 推私有节点 → 算依赖 → Secret → modal deploy。
     #    Secret 挪到了私有节点推送之后、modal deploy 之前,见 3.1。
@@ -2299,7 +2309,7 @@ def _setup_routes():
         # 在 prepare 之后才 int() 炸掉,流被截断,前端只看到一句笼统的失败。
         body = await _json_object(request)
         for _k in ("token_id", "token_secret", "workspace", "hf_token", "civitai_token", "app_name",
-                   "volume_name", "default_gpu", "comfy_api_key", "aigc_studio_base_url",
+                   "volume_name", "default_gpu", "cheap_gpu", "top_gpu", "comfy_api_key", "aigc_studio_base_url",
                    "aigc_bypass_secret", "gpu_tier"):
             _opt_str(body, _k)
         _sd = body.get("scaledown_window")
@@ -2312,6 +2322,11 @@ def _setup_routes():
             raise _BadRequest("gpu_tier 非法")
         # token_secret 现在不回显到前端(/config 已抹掉),留空 = 沿用已存的;token_id 同理
         _stored = cfg_mod.load_config()
+        for gpu_key, default in (("default_gpu", "H100"), ("cheap_gpu", "L40S"), ("top_gpu", "B200")):
+            try:
+                body[gpu_key] = gpu_profiles.normalize_gpu_spec(body.get(gpu_key) or _stored.get(gpu_key) or default)
+            except ValueError as e:
+                raise _BadRequest(str(e))
         token_id = (body.get("token_id") or "").strip() or (_stored.get("modal_token_id") or "")
         token_secret = (body.get("token_secret") or "").strip() or (_stored.get("modal_token_secret") or "")
         workspace = (body.get("workspace") or "").strip()
