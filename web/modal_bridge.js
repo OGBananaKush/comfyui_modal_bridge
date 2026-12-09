@@ -60,7 +60,7 @@ const I18N = {
   "dlg.gpu.tier_failed": { zh: "✗ 切换失败:{msg}", en: "✗ switch failed: {msg}" },
   "dlg.gpu.note":     { zh: "⚡ 换档立即生效,无需部署;Auto 按显存自动选档 —— 悬停看详情", en: "⚡ Tier switch is instant, no redeploy; Auto picks by VRAM — hover for details" },
   "dlg.gpu.note_full":{ zh: "四档 worker(CPU/省钱/标准/顶配)是一次部署全建好的,选哪档只是运行时路由,空闲的档 scale-to-zero 不花钱。Auto:小图走省钱档、超主卡显存自动升顶配档(防 OOM),按工作流估算显存自动选。显存不够会退化成频繁 offload(慢几倍且不报错),但显存够之后再加大对速度帮助有限 —— 别只盯着最贵那档。想换某档具体是哪张卡(default_gpu/cheap_gpu/top_gpu),改 config.json 后需要重新部署。",
-                        en: "All four workers (CPU/cheap/standard/top) are created by a single deploy; picking a tier is pure runtime routing and idle tiers scale to zero. Auto: small jobs go cheap, anything above the primary card's VRAM escalates to the top tier (OOM guard). Too little VRAM silently degrades into constant offloading (several times slower, no error), but past the point where the model fits, more VRAM buys little speed. Changing which card a tier maps to (default_gpu/cheap_gpu/top_gpu) requires editing config.json and redeploying." },
+                        en: "All four workers (CPU/cheap/standard/top) are created by a single deploy; picking a tier is pure runtime routing and idle tiers scale to zero. Auto: small jobs go cheap, anything above the primary card's VRAM escalates to the top tier (OOM guard). Too little VRAM silently degrades into constant offloading (several times slower, no error), but past the point where the model fits, more VRAM buys little speed. Changing which card a tier maps to (default_gpu/cheap_gpu/top_gpu) is available below and requires redeploying." },
   "vram.warn.title":  { zh: "⚠ 显存可能不够", en: "⚠ VRAM may be tight" },
   "vram.warn.body":   { zh: "预估需 ~{est}GB(模型 {model}GB),超过所选 {gpu}({cap}GB)。可能 offload 变慢甚至 OOM。",
                         en: "Est. ~{est}GB ({model}GB models) exceeds the selected {gpu} ({cap}GB). May offload (slow) or OOM." },
@@ -1296,7 +1296,7 @@ function newProgress(initialStage = "preparing", wfName = null) {
 // =====================================================================
 // 单次跑(submit + poll + fetch_result)
 // =====================================================================
-// GPU:统一全部走 H100 → H200(原生 fallback)。
+// GPU:统一全部走 H100 → A100-80GB(原生 fallback)。
 // 不再按显存分档 —— 之前把小模型(klein 等)丢到 L40S 反而比大模型在 H100 上慢。
 // tier 入参保留(后端兼容),但恒为 "80g" 都指向同一个 H100 worker。
 // =====================================================================
@@ -1927,7 +1927,7 @@ async function runOnceTracked(workflowPrompt, outputNodeIds, ctx, submitGuard, b
         lastStatus = pData.status;
         log("status →", pData.status);
         if (pData.status === "running") {
-          ctx.stage("running", `${batchSuffix}inference (gpu=${gpu})`, true);
+          ctx.stage("running", `${batchSuffix}Preparing workflow / loading models (gpu=${gpu}); waiting for sampling progress`, true);
         } else if (pData.status === "queued") {
           ctx.stage("queued", `${batchSuffix}Waiting for worker...`, true);
         }
@@ -2237,7 +2237,33 @@ async function ensureModelsAvailable(prompt, ctx) {
 // 主入口:批量包装
 // =====================================================================
 // GPU 显存表(GB)。键与 Setup 下拉/后端 default_gpu 一致。
-const GPU_VRAM = { "L40S": 48, "A100-80GB": 80, "H100": 80, "H200": 141, "B200": 180 };
+const GPU_VRAM = { "T4": 16, "L4": 24, "A10": 24, "L40S": 48, "A100-40GB": 40,
+  "A100-80GB": 80, "RTX-PRO-6000": 96, "H100": 80, "H200": 141, "B200": 180, "B300": 288 };
+const GPU_NAMES = Object.keys(GPU_VRAM);
+function gpuSpecParts(spec) {
+  const [name, count] = String(spec).split(":");
+  return [name, Number(count || 1)];
+}
+function gpuAllocationFields(cfg, inputCss, labelCss, noteCss) {
+  return [["cheap_gpu", "Economy tier", "L40S"], ["default_gpu", "Primary tier", "H100"],
+    ["top_gpu", "Large-memory tier", "B200"]].map(([key, label, fallback]) => {
+    const [name, count] = gpuSpecParts(cfg[key] || fallback);
+    const max = name === "RTX-PRO-6000" ? 1 : name === "A10" ? 4 : 8;
+    return `<label style="${labelCss}">${label}: GPU type</label>
+      <select id="mb-gpu-${key}" style="${inputCss}">${GPU_NAMES.map(gpu =>
+        `<option value="${gpu}"${gpu === name ? " selected" : ""}>${gpu === "H200" ? "H200 SXM" : gpu} — ${GPU_VRAM[gpu.split(":")[0]]} GB per GPU</option>`).join("")}</select>
+      <label style="${labelCss}">GPUs per worker (advanced)</label>
+      <select id="mb-count-${key}" style="${inputCss}">${Array.from({length: max}, (_, i) => i + 1).map(n =>
+        `<option value="${n}"${n === count ? " selected" : ""}>${n}</option>`).join("")}</select>`;
+  }).join("") + `<div style="${noteCss}">GPU type/count changes require Push to Cloud. Multiple GPUs are reserved for nodes that explicitly use multiple CUDA devices; ordinary ComfyUI sampling still uses one GPU. VRAM does not automatically combine. RTX PRO 6000 is limited to one GPU because Modal's public multi-GPU list does not document it. B300 switches the shared image to CUDA 13.2 and PyTorch SDPA; the bundled SageAttention wheel is omitted.</div>
+    <div id="mb-allocation-note" style="${noteCss}"></div>`;
+}
+function gpuSpecFromInputs(panel, key) {
+  const name = panel.querySelector(`#mb-gpu-${key}`).value;
+  const count = Number(panel.querySelector(`#mb-count-${key}`).value);
+  return count > 1 ? `${name}:${count}` : name;
+}
+
 
 // 显存预警:点 Modal 前用「模型总显存 ×1.15」对比所选显卡。超了弹确认。
 // 返回 true=继续, false=用户中止(去换显卡)。任何异常都放行 —— 预警是辅助,不该挡正常流程。
@@ -2253,7 +2279,7 @@ async function vramPreflightOrConfirm(prompt, cfgNow) {
       : tier === "cheap" ? (cfgNow.cheap_gpu || "L40S")
       : tier === "top" ? (cfgNow.top_gpu || "B200")
       : (cfgNow.default_gpu || "H100");
-    const cap = GPU_VRAM[gpu];
+    const cap = GPU_VRAM[gpu.split(":")[0]];
     if (!cap) return true;
     const r = await bridgeFetch("/modal_bridge/estimate_vram", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -2765,7 +2791,7 @@ async function syncCpuGuessToConfig(value) {
 // 就会和没写的那些分裂成两个同名分类(2026-08-30 踩过)。
 // category 是 [分类, 小节, 显示名];id 不变就不会丢用户已保存的值。
 const SETTINGS = [
-  // 注:GPU 已统一为 H100→H200(原生 fallback),不再有显存档选项。
+  // 注:GPU 已统一为 H100→A100-80GB(原生 fallback),不再有显存档选项。
   {
     id: "ModalBridge.batchCount",
     name: "Batch count",
@@ -3083,6 +3109,7 @@ async function openDeployDialog() {
         <option value="primary"${curTier==="primary"?" selected":""}>${escHtml(t("dlg.gpu.opt_primary", { gpu: cfg.default_gpu || "H100" }))}</option>
         <option value="top"${curTier==="top"?" selected":""}>${escHtml(t("dlg.gpu.opt_top", { gpu: cfg.top_gpu || "B200" }))}</option>
       </select>
+      ${gpuAllocationFields(cfg, inputCss, labelCss, noteCss)}
       <div id="mb-dep-tiermsg" style="margin:0 0 6px;color:#10b981;font-size:12px;"></div>
       <div style="${noteCss}margin-top:0;cursor:help;" title="${t("dlg.gpu.note_full")}">${t("dlg.gpu.note")}</div>
     </div>
@@ -3163,6 +3190,11 @@ async function openDeployDialog() {
     const tierNow = tierOf(cfg);
     const sel = panel.querySelector("#mb-dep-gputier");
     if ([...sel.options].some((o) => o.value === tierNow)) sel.value = tierNow;
+    for (const [tier, key, fallback] of [["cheap", "cheap_gpu", "L40S"], ["primary", "default_gpu", "H100"], ["top", "top_gpu", "B200"]]) {
+      const option = [...sel.options].find(o => o.value === tier);
+      if (option) option.textContent = t(`dlg.gpu.opt_${tier}`, {gpu: cfg[key] || fallback});
+    }
+
   };
   overlay._applyCfg = applyCfg;
 
@@ -3387,6 +3419,29 @@ async function openDeployDialog() {
   // SageAttention:和 GPU 档位不同,它不是运行时路由 —— 开关经 deploy_env 烤进镜像 env,
   // 由 worker 启动参数(--use-sage-attention)消费,所以改完必须点「部署」才生效
   // (只重建最后的 .env() 层,秒级)。这里即时存 config,部署时 deploy_env 读走。
+  const allocationKeys = ["cheap_gpu", "default_gpu", "top_gpu"];
+  const updateAllocationNote = () => {
+    const specs = allocationKeys.map(key => gpuSpecFromInputs(panel, key));
+    const multi = specs.some(spec => gpuSpecParts(spec)[1] > 1);
+    const b300 = specs.some(spec => gpuSpecParts(spec)[0] === "B300");
+    panel.querySelector("#mb-allocation-note").textContent =
+      (multi ? "Multiple GPUs selected: all reserved GPUs are billed; standard sampling will not automatically use the additional devices. " : "") +
+      (b300 ? "B300 selected: the next push builds CUDA 13.2 / PyTorch cu132 for all tiers. First build can take several minutes. " : "") +
+      "Push to Cloud to apply allocation changes.";
+  };
+  for (const key of allocationKeys) {
+    const gpuSelect = panel.querySelector(`#mb-gpu-${key}`);
+    const countSelect = panel.querySelector(`#mb-count-${key}`);
+    gpuSelect.onchange = () => {
+      const count = Number(countSelect.value);
+      const max = gpuSelect.value === "RTX-PRO-6000" ? 1 : gpuSelect.value === "A10" ? 4 : 8;
+      countSelect.innerHTML = Array.from({length: max}, (_, i) => i + 1).map(n =>
+        `<option value="${n}"${n === Math.min(count, max) ? " selected" : ""}>${n}</option>`).join("");
+      updateAllocationNote();
+    };
+    countSelect.onchange = updateAllocationNote;
+  }
+  updateAllocationNote();
   goBtn.onclick = async () => {
     const payload = {
       workspace: panel.querySelector("#mb-dep-ws").value.trim(),
@@ -3396,6 +3451,7 @@ async function openDeployDialog() {
       // 即时保存)。各档具体绑哪张卡由 cheap_gpu / default_gpu / top_gpu 决定,那才是部署期
       // 固定的(@app.cls 的 gpu= 参数),要换卡型得改 config.json 再部署。
       gpu_tier: tierSel.value,
+      ...Object.fromEntries(allocationKeys.map(key => [key, gpuSpecFromInputs(panel, key)])),
       comfy_api_key: panel.querySelector("#mb-dep-comfy").value.trim(),
       // AIGC Studio 的 **URL** 在「设置 → Modal Bridge → Advanced」里填,改动即时写回 config,
       // 所以这里不带那个键(后端对「键不存在」保留已存值)。
@@ -3465,7 +3521,7 @@ async function openDeployDialog() {
 // =====================================================================
 // 注:这两个 tooltip 同时用作 DOM 选择器(下方 querySelector button[title=...]),
 // 不做 i18n(否则切语言后选择器对不上已注册的按钮)。保持稳定英文。
-const BUTTON_TOOLTIP = "Queue on Modal (H100, see Settings)";
+const BUTTON_TOOLTIP = "Queue on Modal (GPU selection in Modal Setup)";
 const SETUP_TOOLTIP = "Modal Bridge: deploy / settings (start here)";
 
 app.registerExtension({
