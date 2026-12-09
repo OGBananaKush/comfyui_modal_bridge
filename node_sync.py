@@ -1718,6 +1718,14 @@ def deploy_env(cfg: dict) -> dict:
     env["MODAL_BRIDGE_DEFAULT_GPU"] = cfg.get("default_gpu", "H100")
     env["MODAL_BRIDGE_CHEAP_GPU"] = cfg.get("cheap_gpu", "L40S")  # 省钱档 GPU(自动降档目标)
     env["MODAL_BRIDGE_TOP_GPU"] = cfg.get("top_gpu", "B200")      # 顶配档 GPU(>主卡显存时自动升档,防 OOM)
+    try:
+        from .bridge_gpu_profiles import uses_b300, normalize_gpu_spec
+    except ImportError:
+        from bridge_gpu_profiles import uses_b300, normalize_gpu_spec
+    for key, env_key in (("default_gpu", "MODAL_BRIDGE_DEFAULT_GPU"),
+                         ("cheap_gpu", "MODAL_BRIDGE_CHEAP_GPU"), ("top_gpu", "MODAL_BRIDGE_TOP_GPU")):
+        env[env_key] = normalize_gpu_spec(env[env_key])
+    env["MODAL_BRIDGE_CUDA_PROFILE"] = "cu132" if uses_b300(cfg) else "cu130"
     env["MODAL_BRIDGE_SCALEDOWN"] = str(cfg.get("scaledown_window", 12))
     env["MODAL_BRIDGE_TIMEOUT"] = str(cfg.get("worker_timeout_sec", 1200))  # worker 超时上限(覆盖最慢类别)
     env["MODAL_BRIDGE_SNAPSHOT"] = "1" if cfg.get("enable_snapshot") else "0"  # 内存快照开关(实验)
