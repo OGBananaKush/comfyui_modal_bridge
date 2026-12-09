@@ -2,6 +2,8 @@
 
 > English | [中文](#chinese)
 
+**This is a fork of the original github repo that adds additional GPU selection for each tier (specifically H200 and B300, but others were added too).**
+
 **A ComfyUI Desktop plugin: push the current workflow to your own Modal Serverless GPU with one click; images / video / 3D flow back to your local canvas.** No good GPU locally, no terminal, no self-hosted cloud ComfyUI — install, enter a token once, click, done.
 
 > Registry: `comfyui_modal_bridge` (publisher `lynclee`) · Search **Modal Bridge** in ComfyUI Manager to install.
