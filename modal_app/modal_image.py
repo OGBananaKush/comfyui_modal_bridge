@@ -14,7 +14,24 @@ from shlex import quote as _q
 from urllib.parse import unquote as _unquote
 
 import modal
+import sys as _sys
 from pathlib import Path
+# The same policy module is packaged into the cloud image below.
+_LOCAL_PLUGIN = str(Path(__file__).resolve().parent.parent)
+if _LOCAL_PLUGIN not in _sys.path:
+    _sys.path.insert(0, _LOCAL_PLUGIN)
+from bridge_gpu_profiles import uses_b300
+
+_B300_BUILD = _os.environ.get("MODAL_BRIDGE_CUDA_PROFILE") == "cu132" or uses_b300({
+    "default_gpu": _os.environ.get("MODAL_BRIDGE_DEFAULT_GPU", "H100"),
+    "cheap_gpu": _os.environ.get("MODAL_BRIDGE_CHEAP_GPU", "L40S"),
+    "top_gpu": _os.environ.get("MODAL_BRIDGE_TOP_GPU", "B200"),
+})
+_CUDA_BASE = "13.2.0" if _B300_BUILD else "13.0.0"
+_TORCH_INDEX = "cu132" if _B300_BUILD else "cu130"
+_SAGE_WHEEL = ("sageattention @ https://github.com/lynclee/comfyui_modal_bridge/releases/download/"
+               "sage-2.2.0-d1a57a5-multiarch/sageattention-2.2.0-cp312-cp312-linux_x86_64.whl")
+
 
 _HERE = Path(__file__).resolve().parent
 _EXTRA_MODEL_PATHS_YAML = _HERE / "extra_model_paths.yaml"
@@ -232,7 +249,7 @@ _BASICSR_SHIM_CMD = (
 # 将来要回退 sage 时,删这里一处即全部生效,不用去动那两个文件。
 cuda_image = (
     modal.Image.from_registry(
-        "nvidia/cuda:13.0.0-cudnn-runtime-ubuntu24.04",
+        f"nvidia/cuda:{_CUDA_BASE}-cudnn-runtime-ubuntu24.04",
         # ⚠ 钉 3.12 而不是更新的 3.13,不是"求稳" —— **3.13 会让一整类老包装不上**。
         # Python 3.13 实装了 PEP 667(Consistent views of namespaces):函数作用域的
         # locals() 改为返回**独立快照**,exec() 往里写的东西在后续 locals() 里看不到。
@@ -279,8 +296,8 @@ cuda_image = (
     # torch 版本与本机无关(本机是 MPS 构建),这里写死跟着镜像的 CUDA 13.0 走。
     # 改版本号 → 这一层及之后(ComfyUI requirements / custom_nodes)全部重 build。
     .pip_install(
-        "torch==2.13.*", "torchvision", "torchaudio",
-        extra_index_url="https://download.pytorch.org/whl/cu130",
+        f"torch==2.13.0+{_TORCH_INDEX}", f"torchvision==0.28.0+{_TORCH_INDEX}", "torchaudio",
+        extra_index_url=f"https://download.pytorch.org/whl/{_TORCH_INDEX}",
     )
     # SageAttention:量化 attention kernel(QK 走 INT8,PV 保 FP16+FP16 累加器),用来替换
     # ComfyUI 默认的 PyTorch SDPA。开关在运行时(MODAL_BRIDGE_SAGE_ATTENTION),包这里总是装,
@@ -309,10 +326,7 @@ cuda_image = (
     #     配方+双卡冒烟数据见 Release 页;B200(sm100)无 dispatch 分支,Python 异常被 ComfyUI
     #     兜住回退 SDPA(attention.py:578)。是否传 --use-sage-attention 由 _worker_boot 按
     #     compute_cap 门控(见 modal_app.py)。
-    .pip_install(
-        "sageattention @ https://github.com/lynclee/comfyui_modal_bridge/releases/download/"
-        "sage-2.2.0-d1a57a5-multiarch/sageattention-2.2.0-cp312-cp312-linux_x86_64.whl"
-    )
+    .pip_install(*([] if _B300_BUILD else [_SAGE_WHEEL]))
     .run_commands("cd /comfyui && pip install -r requirements.txt")
     .run_commands(_CLONE_CMD, secrets=_CLONE_SECRETS)
     .run_commands(_INSTALL_REQS_CMD)
@@ -410,7 +424,10 @@ cuda_image = (
     # 两文件仍是合法 Python),任一不满足即 build 失败 —— 杜绝"镜像跑起来了但补丁没打上"。
     # 定论与真机复现来自同机 comfyagent 会话(RunPod,2026-08-20);① 与其
     # scripts/patch_sage_int64.py 输出逐字节一致。
+    .run_commands("mkdir -p /opt/bridge && touch /opt/bridge/no-bundled-sage" if _B300_BUILD
+                  else "rm -f /opt/bridge/no-bundled-sage")
     .run_commands(
+        r"""if [ -f /opt/bridge/no-bundled-sage ]; then echo '[bridge] cu132: using PyTorch SDPA'; else """
         r"""T=$(python -c "import sageattention,os;print(os.path.join(os.path.dirname(sageattention.__file__),'triton'))") && """
         r"""Q=$(python -c "import sageattention,os;print(os.path.join(os.path.dirname(sageattention.__file__),'quant.py'))") && """
         # ① int32 → int64。**整个 triton/ 目录一起打**,不只 quant_per_thread.py ——
@@ -425,11 +442,16 @@ cuda_image = (
         r"""test "$(grep -c 'v = v.contiguous()' "$Q")" = 1 && """
         # ③ 两个文件都必须仍是合法 Python
         r"""python -c "import ast,glob,sys;[ast.parse(open(f).read()) for f in glob.glob(sys.argv[1]+'/*.py')+[sys.argv[2]]]" "$T" "$Q" && """
-        r"""echo '[bridge] sage patches OK (int64 + v-contiguous)'"""
+        r"""echo '[bridge] sage patches OK (int64 + v-contiguous)'; fi"""
     )
     # 单独一层而不是并进上面那条:失败策略相反(那条 fail-closed、这条 skip-if-absent),
     # 混在一起读的人容易把两者的语义搞混。层本身很轻,不值得为省一层牺牲可读性。
     .run_commands(_BASICSR_SHIM_CMD)
+    .pip_install(
+        "opentelemetry-api==1.46.1",
+        "opentelemetry-sdk==1.46.1",
+    )
+    .run_commands('python -c \'import importlib.metadata as m; print(\'"\'"\'[bridge GPU expansion] FastAPI\'"\'"\', m.version(\'"\'"\'fastapi\'"\'"\'), \'"\'"\'OTel\'"\'"\', m.version(\'"\'"\'opentelemetry-api\'"\'"\'))\'')
     .run_commands("mkdir -p /comfy-volume")
     # 把部署时的 MODAL_BRIDGE_* 配置烤进镜像环境 → 容器运行时能读到真实值。
     # ⚠ 关键:modal deploy 子进程的 env(node_sync.deploy_env 注入)只在"部署解析期"可见,
@@ -449,9 +471,9 @@ cuda_image = (
         # ⚠ 只在 node_sync 里设不够 —— 那只进部署子进程,不进容器;漏在这里 = 开关静默失效。
         "MODAL_BRIDGE_DISABLE_DYNAMIC_VRAM",
         # 同上:_worker_boot 据此决定要不要加 --use-sage-attention。
-        "MODAL_BRIDGE_SAGE_ATTENTION",
+        "MODAL_BRIDGE_SAGE_ATTENTION", "MODAL_BRIDGE_CUDA_PROFILE",
     ) if _os.environ.get(k)})
     .add_local_file(str(_EXTRA_MODEL_PATHS_YAML), "/comfyui/extra_model_paths.yaml")
     .add_local_python_source("modal_image", "_comfy_ws", "_custom_nodes_data", "comfy_log",
-                             "aigc_delivery", "_local_nodes_boot", "_local_nodes_data")
+                             "aigc_delivery", "_local_nodes_boot", "_local_nodes_data", "bridge_gpu_profiles")
 )
