@@ -31,6 +31,7 @@ import modal
 
 from aigc_delivery import normalize_delivery, public_delivery
 from modal_image import cuda_image
+from bridge_gpu_profiles import allocation_candidates
 
 
 # ============================================================================
@@ -113,19 +114,6 @@ _STALE_GRACE_S = 120
 # 这条只为兜住「容器在 @modal.enter 就失败(镜像 / 依赖 / ComfyUI 起不来)」:run() 根本不会执行,
 # 状态永远 queued,不回收、Dict 一直涨,CLI / MCP 一直等(2026-09-24 review #12)。
 _QUEUE_STALE_S = 6 * 3600
-# Modal 撞 timeout 时,往容器里送的也是 InputCancellation —— 和用户取消是同一个异常,只能按已执行时长区分。
-# 计时起点取 _worker_run 的入口:Modal 从 input 开始执行起算,两者只差毫秒级;余量覆盖调度和时钟误差。
-# 以前两者都记成 cancelled、原因为空,看起来像有人手动取消(2026-11-04 c4704ddf:取消信号落在 start 后整 1200.0s)。
-_TIMEOUT_CANCEL_MARGIN_S = 5
-
-
-def _cancellation_outcome(elapsed: float) -> dict:
-    """InputCancellation 落到 worker 时的终态:执行时长到了部署时的超时上限 → 撞超时(failed + 原因),否则是用户取消。"""
-    if elapsed >= WORKER_TIMEOUT - _TIMEOUT_CANCEL_MARGIN_S:
-        return {"status": "failed", "timed_out": True,
-                "error": (f"任务执行超过 worker 超时上限 {WORKER_TIMEOUT}s,被 Modal 终止(这段时间已计费)。"
-                          f"上限由 config 的 worker_timeout_sec 决定,改完要重新部署才生效;也可以把任务拆小。")}
-    return {"status": "cancelled"}
 
 
 def _stale_reason(s, now: float) -> str:
@@ -509,6 +497,13 @@ def _worker_boot(self, cpu: bool = False, load_local_nodes: bool = True):
     # cpu=True:CPU-only 容器(无 GPU)→ 给 ComfyUI 传 --cpu 强制 CPU 模式,根本不碰 CUDA 初始化,
     # 避免 CUDA 版 torch 在无驱动机器上自动探测的边角风险。GPU 容器走默认(自动用 CUDA)。
     self._cpu = cpu
+    if not cpu:
+        print("[bridge] GPU allocation (extra devices require multi-GPU-aware nodes):", flush=True)
+        try:
+            subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader"],
+                           check=False, timeout=10)
+        except Exception as e:
+            print(f"[bridge] GPU allocation diagnostics unavailable: {type(e).__name__}")
     models_vol.reload()  # 启动前同步 Volume(ComfyUI 还没打开文件,不冲突)
     # 本地自写节点(没有 git remote、传不上 GitHub 的那些)从 Volume 解压进 custom_nodes/。
     # 必须在 ComfyUI 起来之前做 —— 它只在启动时扫一次 custom_nodes。失败不阻断启动。
@@ -535,7 +530,7 @@ def _worker_boot(self, cpu: bool = False, load_local_nodes: bool = True):
         # 关掉 = 估算式加载,更快;代价是显存不够时直接 OOM,没有降速兜底。
         cmd.append("--disable-dynamic-vram")
     sage_on = False
-    if not cpu and _SAGE_ATTENTION:
+    if not cpu and _SAGE_ATTENTION and os.environ.get("MODAL_BRIDGE_CUDA_PROFILE") != "cu132":
         # 只在 wheel 真有 kernel 的架构上开 sage:multiarch wheel 含 sm_89(L40S)+ sm_90a(H100),
         # 双卡冒烟对 SDPA 余弦 0.9992+(含 H3 真实形状 56×90720×96),见 Release
         # sage-2.2.0-d1a57a5-multiarch。门控存在的原因:sm89 分支若装的是错架构代码,launch
@@ -748,7 +743,7 @@ def _container_id() -> str:
 
 
 # 实际卡型。worker 声明的是 gpu=list(Modal 按顺序 fallback),job 的 gpu 字段只是候选列表
-# (如 "H100→H200"),不是这单跑在哪张卡上。同 seed 对比、性能归因都要它:sm80 与 sm90 走不同的
+# (如 "H100→A100-80GB"),不是这单跑在哪张卡上。同 seed 对比、性能归因都要它:sm80 与 sm90 走不同的
 # attention kernel,comfyagent 同 seed 两单 PSNR 26.8 dB、卡型查不到,就没法归因(2026-09-28)。
 # 与容器指纹同理:只在 snap=False 的钩子里探测,别烤进内存快照(恢复到的可能是另一种卡)。
 _GPU_NAME = ""
@@ -769,31 +764,6 @@ def _detect_gpu_name() -> str:
 
 def _gpu_name() -> str:
     return _GPU_NAME or _detect_gpu_name()
-
-
-_PROVENANCE: dict | None = None
-
-
-def _provenance() -> dict:
-    """这一单**实际**跑在的版本:桥版本和 ComfyUI tag 取本容器镜像里烤的 ENV,commit 取 /comfyui 的 git HEAD。
-    下游拿它判断「同 seed 两次结果不同是不是版本变了」。不能用 /health 的 deployed_version 代替:
-    部署时还在跑的任务留在旧容器上跑完,那时 /health 报的已经是新版本。
-    取不到的字段不写(不拿默认值冒充),每个容器只算一次。"""
-    global _PROVENANCE
-    if _PROVENANCE is None:
-        p = {}
-        for key, env in (("bridge_version", "MODAL_BRIDGE_VERSION"), ("comfyui_tag", "MODAL_BRIDGE_COMFYUI_TAG")):
-            if os.environ.get(env):
-                p[key] = os.environ[env]
-        try:
-            r = subprocess.run(["git", "-C", "/comfyui", "rev-parse", "--short=12", "HEAD"],
-                               capture_output=True, text=True, timeout=10)
-            if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{7,40}", r.stdout.strip()):
-                p["comfyui_commit"] = r.stdout.strip()
-        except Exception:
-            pass
-        _PROVENANCE = p
-    return dict(_PROVENANCE)
 
 
 def _worker_ensure_alive(self):
@@ -916,7 +886,6 @@ def _worker_run(workflow: dict, job_id: str, input_images: list | None = None,
     # call_id 现在存独立 key(见 run_endpoint);等它出现仅为让 cancel 可用,等不到也继续。
     # ⚠ 等的是**真实** call_id:run_endpoint 会先写占位值,认占位就等于没等。
     # 占位值说明 run_endpoint 还没写回(或已经死了写不回了)→ 自己补上,不必干等(见 _claim_pending_call_id)。
-    t_entry = time.time()   # Modal timeout 的计时起点(见 _cancellation_outcome),必须在任何等待之前取
     for _ in range(50):  # 最多 ~5s
         if _call_id(job_id) or _claim_pending_call_id(job_id):
             break
@@ -947,8 +916,7 @@ def _worker_run(workflow: dict, job_id: str, input_images: list | None = None,
         job_state[job_id] = {**cur, "status": "running", "started_at": time.time(),
                              "timeout_s": WORKER_TIMEOUT,   # 按任务记超时,见 _stale_reason
                              # 实际卡型(gpu 字段只是候选列表,见 _GPU_NAME)。之后的写入都是 {**现有记录} 合并,会一路带到终态
-                             **({"gpu_actual": gpu_actual} if gpu_actual else {}),
-                             **_provenance()}   # bridge_version / comfyui_tag / comfyui_commit,同样带到终态
+                             **({"gpu_actual": gpu_actual} if gpu_actual else {})}
         try:
             del job_state[f"{job_id}:progress"]   # 同 id 被回收后再提交时,别显示上一次的进度
         except Exception:
@@ -1048,12 +1016,10 @@ def _worker_run(workflow: dict, job_id: str, input_images: list | None = None,
             #   状态停在 running,22 分钟后被 _stale_reason 误报成「被 Modal 强杀、已计费」,
             #   而那是用户自己取消的任务(2026-09-24 review)。写的是同一个值,与 cancel_endpoint
             #   不冲突;已是终态(worker 抢先写完)就不动。
-            #   撞超时也走这里(Modal 同样送 InputCancellation),按执行时长落成 failed + 原因,见 _cancellation_outcome。
             try:
                 cur = job_state.get(job_id) or {}
                 if cur.get("status") not in ("completed", "failed", "cancelled"):
-                    now = time.time()
-                    job_state[job_id] = {**cur, **_cancellation_outcome(now - t_entry), "completed_at": now}
+                    job_state[job_id] = {**cur, "status": "cancelled", "completed_at": time.time()}
             except Exception:
                 pass
         raise
@@ -1134,23 +1100,25 @@ def _worker_entry(self, workflow: dict, job_id: str, input_images: list | None,
 
 # GPU 在部署时由 config.default_gpu 决定(deploy_env 传 MODAL_BRIDGE_DEFAULT_GPU)。
 # ⚠ Modal 的 gpu 是部署时固定的,运行时不可变 —— 换显卡需重新部署。
-# 每档带 Modal 原生 fallback(排不到主卡自动降级到链里下一个)。
+# Explicit device selections retain their VRAM capacity; H100 can use H200 capacity.
 _PRIMARY_GPU = os.environ.get("MODAL_BRIDGE_DEFAULT_GPU", "H100")
-_GPU_CHAIN = {
-    "B200":      ["B200", "H200", "H100"], # 180G Blackwell 最强档,排不到降 H200/H100
-    "H100":      ["H100", "H200"],        # 主卡排不到落 H200(sm90,sage 照开)。不再降 A100:它不在 sage
-                                          # 白名单、退回 SDPA,H3 同参数墙钟慢 2.2–2.4 倍,按秒价算整单反而更贵
-                                          # (2026-11-04 comfyagent jobs.db 实查,用户批准换卡)
-    "H200":      ["H200", "H100"],         # 141G 大卡,降级到 H100
-    "A100-80GB": ["A100-80GB"],
-    "L40S":      ["L40S"],                  # 选 L40S 是为省钱,不 fallback 到贵卡
-}
-_GPU_LIST = _GPU_CHAIN.get(_PRIMARY_GPU, [_PRIMARY_GPU])
+_GPU_CHAIN = {'B200': ['B200'],
+ 'B300': ['B300'],
+ 'H100': ['H100', 'H200'],
+ 'H200': ['H200'],
+ 'RTX-PRO-6000': ['RTX-PRO-6000'],
+ 'A100-80GB': ['A100-80GB'],
+ 'A100-40GB': ['A100-40GB'],
+ 'L40S': ['L40S'],
+ 'A10': ['A10'],
+ 'L4': ['L4'],
+ 'T4': ['T4']}
+_GPU_LIST = allocation_candidates(_PRIMARY_GPU, _GPU_CHAIN)
 
 # 省钱档 GPU(默认 L40S)。估算显存放得下的工作流自动降到这张卡跑(路由见 run_endpoint)。
 # 与主卡相同(用户把 default 设成 L40S 之类)则不启用,所有 GPU 任务仍走主 worker。
 _CHEAP_GPU = os.environ.get("MODAL_BRIDGE_CHEAP_GPU", "L40S")
-_CHEAP_GPU_LIST = _GPU_CHAIN.get(_CHEAP_GPU, [_CHEAP_GPU])
+_CHEAP_GPU_LIST = allocation_candidates(_CHEAP_GPU, _GPU_CHAIN)
 _CHEAP_ENABLED = _CHEAP_GPU != _PRIMARY_GPU
 
 # 顶配档 GPU(默认 B200 180G):估算显存超过主卡的工作流升到这跑,防 OOM(升档 = 正确性兜底)。
@@ -1260,7 +1228,7 @@ class ComfyWorkerCPU:
 
 # tier 入参保留兼容(前端仍可能传 80g/40g),但 GPU 由部署时的 default_gpu 决定,不再按 tier 分档。
 _TIER_WORKERS = {"80g": ComfyWorker, "40g": ComfyWorker}
-_GPU_DISPLAY = "→".join(_GPU_LIST)  # 如 "H100→H200",进度卡/日志显示真实显卡
+_GPU_DISPLAY = "→".join(_GPU_LIST)  # 如 "H100→A100-80GB",进度卡/日志显示真实显卡
 _TIER_GPU_DISPLAY = {"80g": _GPU_DISPLAY, "40g": _GPU_DISPLAY}
 _CHEAP_GPU_DISPLAY = "→".join(_CHEAP_GPU_LIST)  # 省钱档显示(如 "L40S")
 _TOP_GPU_DISPLAY = "→".join(_TOP_GPU_LIST)        # 顶配档显示(如 "B200")
